@@ -1,5 +1,6 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <pipewire/pipewire.h>
 #ifndef ECHRNG
@@ -20,6 +21,9 @@ struct endpoint {
 	struct bridge *bridge;
 	bool capture;
 	unsigned channels;
+	const char *device_uid;	/* NULL = macOS default device */
+	const char *node_name;
+	const char *description;
 	struct pw_stream *stream;
 	struct spa_hook listener;
 	AudioQueueRef queue;
@@ -200,20 +204,68 @@ static const struct pw_stream_events stream_events = {
 	.process = on_process,
 };
 
-static unsigned input_channels(void)
+/* Resolve a device UID to an AudioDeviceID, or the current default device
+ * for the scope when uid is NULL. Returns kAudioObjectUnknown on failure. */
+static AudioDeviceID resolve_device(const char *uid, bool capture)
 {
 	AudioObjectPropertyAddress address = {
-		kAudioHardwarePropertyDefaultInputDevice,
+		capture ? kAudioHardwarePropertyDefaultInputDevice :
+			  kAudioHardwarePropertyDefaultOutputDevice,
 		kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
 	};
 	AudioDeviceID device = kAudioObjectUnknown;
 	UInt32 size = sizeof(device);
-	if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device) ||
-	    device == kAudioObjectUnknown)
+
+	if (uid == NULL)
+		return AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL,
+				&size, &device) ? kAudioObjectUnknown : device;
+
+	address.mSelector = kAudioHardwarePropertyDevices;
+	if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &size))
+		return kAudioObjectUnknown;
+	AudioDeviceID *devices = malloc(size);
+	if (devices == NULL)
+		return kAudioObjectUnknown;
+
+	CFStringRef wanted = CFStringCreateWithCString(NULL, uid, kCFStringEncodingUTF8);
+	AudioDeviceID found = kAudioObjectUnknown;
+	if (wanted != NULL &&
+	    !AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, devices)) {
+		AudioObjectPropertyAddress uid_address = {
+			kAudioDevicePropertyDeviceUID,
+			kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+		};
+		for (unsigned i = 0; i < size / sizeof(AudioDeviceID); i++) {
+			CFStringRef device_uid = NULL;
+			UInt32 uid_size = sizeof(device_uid);
+			if (AudioObjectGetPropertyData(devices[i], &uid_address, 0, NULL,
+					&uid_size, &device_uid) || device_uid == NULL)
+				continue;
+			bool match = CFStringCompare(device_uid, wanted, 0) == kCFCompareEqualTo;
+			CFRelease(device_uid);
+			if (match) {
+				found = devices[i];
+				break;
+			}
+		}
+	}
+	if (wanted != NULL)
+		CFRelease(wanted);
+	free(devices);
+	return found;
+}
+
+static unsigned device_channels(AudioDeviceID device, bool capture)
+{
+	if (device == kAudioObjectUnknown)
 		return 0;
 
-	address.mSelector = kAudioDevicePropertyStreamConfiguration;
-	address.mScope = kAudioDevicePropertyScopeInput;
+	AudioObjectPropertyAddress address = {
+		kAudioDevicePropertyStreamConfiguration,
+		capture ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput,
+		kAudioObjectPropertyElementMain,
+	};
+	UInt32 size = 0;
 	if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size))
 		return 0;
 	AudioBufferList *list = malloc(size);
@@ -229,13 +281,48 @@ static unsigned input_channels(void)
 	return SPA_MIN(channels, 2u);
 }
 
-static bool start_endpoint(struct endpoint *end, struct bridge *bridge, bool capture)
+static bool set_queue_device(struct endpoint *end)
+{
+	if (end->device_uid == NULL)
+		return true;
+
+	CFStringRef uid = CFStringCreateWithCString(NULL, end->device_uid, kCFStringEncodingUTF8);
+	if (uid == NULL)
+		return false;
+	OSStatus error = AudioQueueSetProperty(end->queue, kAudioQueueProperty_CurrentDevice,
+			&uid, sizeof(CFStringRef));
+	CFRelease(uid);
+	if (error) {
+		fail(end, "AudioQueueSetProperty(CurrentDevice)", error);
+		return false;
+	}
+	return true;
+}
+
+static bool start_endpoint(struct endpoint *end, struct bridge *bridge, bool capture,
+		const char *device_uid, const char *node_name, const char *description)
 {
 	end->bridge = bridge;
 	end->capture = capture;
-	end->channels = capture ? input_channels() : 2;
+	end->device_uid = device_uid;
+	end->node_name = node_name != NULL ? node_name :
+		(capture ? "coreaudio.input" : "coreaudio.output");
+	end->description = description != NULL ? description :
+		node_name != NULL ? node_name :
+		(capture ? "macOS Default Input" : "macOS Default Output");
+
+	AudioDeviceID device = resolve_device(device_uid, capture);
+	if (device == kAudioObjectUnknown) {
+		fprintf(stderr, "%s: Core Audio device not found: %s\n",
+			capture ? "input" : "output",
+			device_uid != NULL ? device_uid : "(default)");
+		return false;
+	}
+	end->channels = device_channels(device, capture);
+	if (end->channels == 0 && !capture)
+		end->channels = 2;	/* playback fallback, as before */
 	if (end->channels == 0) {
-		fputs("No default Core Audio input device found.\n", stderr);
+		fputs("No Core Audio input device found.\n", stderr);
 		return false;
 	}
 
@@ -256,6 +343,8 @@ static bool start_endpoint(struct endpoint *end, struct bridge *bridge, bool cap
 		fail(end, "creating Core Audio queue", error);
 		return false;
 	}
+	if (!set_queue_device(end))
+		return false;
 
 	for (unsigned i = 0; i < SPA_N_ELEMENTS(end->buffers); i++) {
 		error = AudioQueueAllocateBuffer(end->queue, queue_frames * frame_bytes(end),
@@ -268,8 +357,8 @@ static bool start_endpoint(struct endpoint *end, struct bridge *bridge, bool cap
 
 	end->stream = pw_stream_new_simple(pw_main_loop_get_loop(bridge->loop), "Core Audio",
 		pw_properties_new(
-			PW_KEY_NODE_NAME, capture ? "coreaudio.input" : "coreaudio.output",
-			PW_KEY_NODE_DESCRIPTION, capture ? "macOS Default Input" : "macOS Default Output",
+			PW_KEY_NODE_NAME, end->node_name,
+			PW_KEY_NODE_DESCRIPTION, end->description,
 			PW_KEY_MEDIA_CLASS, capture ? "Audio/Source" : "Audio/Sink",
 			PW_KEY_MEDIA_TYPE, "Audio",
 			PW_KEY_NODE_LATENCY, "512/48000",
@@ -323,17 +412,44 @@ static void on_signal(void *data, int signal)
 int main(int argc, char **argv)
 {
 	bool playback = true, capture = false;
+	const char *in_uid = NULL, *out_uid = NULL;
+	const char *in_name = NULL, *out_name = NULL;
+	const char *in_desc = NULL, *out_desc = NULL;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--input"))
+		const char *arg = argv[i];
+		const char *value = strchr(arg, '=');
+		if (!strcmp(arg, "--input")) {
 			capture = true;
-		else if (!strcmp(argv[i], "--input-only")) {
+		} else if (!strcmp(arg, "--input-only")) {
 			playback = false;
 			capture = true;
+		} else if (value != NULL && !strncmp(arg, "--input-device=", 15)) {
+			in_uid = value + 1;
+			capture = true;
+		} else if (value != NULL && !strncmp(arg, "--output-device=", 16)) {
+			out_uid = value + 1;
+		} else if (value != NULL && !strncmp(arg, "--input-name=", 13)) {
+			in_name = value + 1;
+			capture = true;
+		} else if (value != NULL && !strncmp(arg, "--output-name=", 14)) {
+			out_name = value + 1;
+		} else if (value != NULL && !strncmp(arg, "--input-description=", 20)) {
+			in_desc = value + 1;
+			capture = true;
+		} else if (value != NULL && !strncmp(arg, "--output-description=", 21)) {
+			out_desc = value + 1;
 		} else {
-			bool help = !strcmp(argv[i], "--help");
+			bool help = !strcmp(arg, "--help");
 			fprintf(help ? stdout : stderr,
-				"Usage: pw-coreaudio [--input | --input-only]\n");
+				"Usage: pw-coreaudio [--input | --input-only]\n"
+				"  [--input-device=UID] [--output-device=UID]\n"
+				"  [--input-name=NAME] [--output-name=NAME]\n"
+				"  [--input-description=TEXT] [--output-description=TEXT]\n");
 			return help ? 0 : 2;
+		}
+		if (value != NULL && value[1] == '\0') {
+			fputs("Empty option value.\n", stderr);
+			return 2;
 		}
 	}
 
@@ -349,8 +465,8 @@ int main(int argc, char **argv)
 	pw_loop_add_signal(loop, SIGINT, on_signal, bridge.loop);
 	pw_loop_add_signal(loop, SIGTERM, on_signal, bridge.loop);
 
-	if ((playback && !start_endpoint(&bridge.output, &bridge, false)) ||
-	    (capture && !start_endpoint(&bridge.input, &bridge, true)))
+	if ((playback && !start_endpoint(&bridge.output, &bridge, false, out_uid, out_name, out_desc)) ||
+	    (capture && !start_endpoint(&bridge.input, &bridge, true, in_uid, in_name, in_desc)))
 		bridge.status = 1;
 	else if (pw_main_loop_run(bridge.loop) < 0)
 		bridge.status = 1;

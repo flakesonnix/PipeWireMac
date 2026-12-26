@@ -79,7 +79,44 @@ def wait_for(check, children, name):
     raise RuntimeError(f"Timed out waiting for {name}.")
 
 
+def parse_start_options(options):
+    playback = True
+    capture = False
+    output_name = "coreaudio.output"
+    input_name = "coreaudio.input"
+    for option in options:
+        if option == "--input":
+            capture = True
+        elif option == "--input-only":
+            playback = False
+            capture = True
+        elif option.startswith("--input-device=") and "=" in option and option.split("=", 1)[1]:
+            capture = True
+        elif option.startswith("--output-device=") and option.split("=", 1)[1]:
+            pass
+        elif option.startswith("--input-name=") and option.split("=", 1)[1]:
+            input_name = option.split("=", 1)[1]
+            capture = True
+        elif option.startswith("--output-name=") and option.split("=", 1)[1]:
+            output_name = option.split("=", 1)[1]
+        elif option.startswith("--input-description=") and option.split("=", 1)[1]:
+            capture = True
+        elif option.startswith("--output-description=") and option.split("=", 1)[1]:
+            pass
+        else:
+            raise RuntimeError(
+                "Usage: pw-mac start [--input | --input-only] "
+                "[--input-device=UID] [--output-device=UID] "
+                "[--input-name=NAME] [--output-name=NAME] "
+                "[--input-description=TEXT] [--output-description=TEXT]")
+    return playback, capture, output_name, input_name
+
+
 def nodes_ready(env, options):
+    try:
+        playback, capture, output_name, input_name = parse_start_options(options)
+    except RuntimeError:
+        return False
     try:
         result = subprocess.run(
             [BIN / "pw-dump"], env=env, capture_output=True, text=True, timeout=1
@@ -92,10 +129,8 @@ def nodes_ready(env, options):
     names = {obj.get("info", {}).get("props", {}).get("node.name") for obj in objects}
     metadata = {entry.get("key") for obj in objects for entry in obj.get("metadata", [])}
     return (
-        (options == ["--input-only"] or
-         ("coreaudio.output" in names and "default.audio.sink" in metadata))
-        and (not options or
-             ("coreaudio.input" in names and "default.audio.source" in metadata))
+        (not playback or (output_name in names and "default.audio.sink" in metadata))
+        and (not capture or (input_name in names and "default.audio.source" in metadata))
     )
 
 
@@ -147,8 +182,7 @@ def start_bridge(env, options):
 
 
 def start(env, options):
-    if options not in ([], ["--input"], ["--input-only"]):
-        raise RuntimeError("Usage: pw-mac start [--input | --input-only]")
+    parse_start_options(options)
     if os.getuid() == 0:
         raise RuntimeError("Run the bridge as your macOS desktop user.")
     for app in ("pipewire", "wireplumber", "pw-coreaudio"):
@@ -220,7 +254,8 @@ def start(env, options):
 
 def main(args):
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: pw-mac start [--input | --input-only]\n"
+        print("Usage: pw-mac start [--input | --input-only] [--input-device=UID] "
+              "[--output-device=UID] [--input-name=NAME] [--output-name=NAME]\n"
               "       pw-mac run COMMAND [ARGS...]\n"
               "       pw-mac pw-play|pw-record|pw-link|pw-dump|wpctl [ARGS...]")
         return

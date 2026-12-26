@@ -31,17 +31,37 @@ done
 
 # glib/gettext are used as prebuilt conda-forge binaries (no source build);
 # only PipeWire, WirePlumber and the CoreAudio bridge are compiled here.
-conda_dir="${TMPDIR:-/tmp}/pwmac-conda"
+case "$(uname -m)" in
+  arm64) mm_arch=osx-arm64 ;;
+  *) mm_arch=osx-64 ;;
+esac
+conda_dir="${TMPDIR:-/tmp}/pwmac-conda-$(uname -m)"
 if [[ ! -e "$conda_dir/lib/pkgconfig/glib-2.0.pc" ]]; then
   mkdir -p "$build/mm"
   if [[ ! -x "$build/mm/bin/micromamba" ]]; then
-    curl --fail --show-error --retry 2 -o "$build/mm/micromamba.tar.bz2" \
-      'https://micro.mamba.pm/api/micromamba/osx-64/latest'
+    curl --fail -L --show-error --retry 2 -o "$build/mm/micromamba.tar.bz2" \
+      "https://micro.mamba.pm/api/micromamba/$mm_arch/latest"
     tar -xjf "$build/mm/micromamba.tar.bz2" -C "$build/mm"
   fi
   "$build/mm/bin/micromamba" create -y -p "$conda_dir" -c conda-forge glib gettext pkg-config
 fi
 ln -sfn "$conda_dir" "$build/conda"
+# glib >= 2.90 lists zlib in gio-2.0.pc Requires.private, but conda-forge
+# libzlib ships no zlib.pc (zlib.h comes from the macOS SDK). Generate a shim.
+if [[ ! -e "$conda_dir/lib/pkgconfig/zlib.pc" ]]; then
+  cat > "$conda_dir/lib/pkgconfig/zlib.pc" <<EOF
+prefix=$conda_dir
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: zlib
+Description: zlib compression library (shim; conda-forge ships no zlib.pc)
+Version: 1.3.2
+Libs: -L\${libdir} -lz
+Cflags: -I\${includedir}
+EOF
+fi
 export PKG_CONFIG_PATH="$conda_dir/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 pkg-config --print-errors --exists glib-2.0 'gio-unix-2.0' sndfile
 
@@ -54,7 +74,7 @@ fi
 fetch() {
   local name="$1" url="$2" sha256="$3" dir="$4"
   if [[ ! -f "$build/$name.tar.gz" ]]; then
-    curl --fail --show-error --retry 2 -o "$build/$name.tar.gz" "$url"
+    curl --fail -L --show-error --retry 2 -o "$build/$name.tar.gz" "$url"
   fi
   echo "$sha256  $build/$name.tar.gz" | shasum -a 256 -c -
   rm -rf "$build/$dir"
@@ -83,6 +103,10 @@ cmake -S "$build/epoll-shim-0.0.20240608" -B "$build/epoll-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$build/prefix" \
   -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=OFF >/dev/null
 cmake --build "$build/epoll-build" >/dev/null
+# Force a fresh copy: otherwise file(INSTALL) skips the unchanged dylib and
+# epoll-shim's install script runs install_name_tool -delete_rpath on the
+# already-stripped destination, printing a spurious error on every rerun.
+rm -f "$build/prefix/lib/libepoll-shim-interpose.0.dylib"
 cmake --install "$build/epoll-build" >/dev/null
 # Homebrew pkg-config paths cannot contain unescaped spaces; quote the shim's own.
 sed -i '' 's|-L${libdir}|-L"${libdir}"|; s|-I${includedir}/libepoll-shim|-I"${includedir}/libepoll-shim"|' \
@@ -124,7 +148,8 @@ codesign --force --sign - "$prefix/bin/pw-coreaudio" >/dev/null 2>&1 || true
 # does not inherit pw-mac's environment.
 app="$prefix/PipeWireCoreAudio.app/Contents"
 mkdir -p "$app/MacOS"
-mv "$prefix/bin/pw-coreaudio" "$app/MacOS/pw-coreaudio.bin"
+# cp, not mv: pw-mac start checks that $prefix/bin/pw-coreaudio exists.
+cp "$prefix/bin/pw-coreaudio" "$app/MacOS/pw-coreaudio.bin"
 cat > "$app/MacOS/pw-coreaudio" <<EOF
 #!/bin/zsh
 export PIPEWIRE_RUNTIME_DIR="\$1"

@@ -51,6 +51,29 @@ this project's daemon regardless of your shell environment. The socket
 lives in `$PW_MAC_RUNTIME_DIR` or `$DARWIN_USER_TEMP_DIR/pw-mac`
 (default: `~/Library/Caches`-free per-user temp dir).
 
+### Explicit devices
+
+By default the bridge follows the current macOS default input/output
+devices. To bind specific devices instead (by Core Audio device UID), pass
+`--input-device=UID` / `--output-device=UID`, optionally with
+`--input-name=` / `--output-name=` and `--input-description=` /
+`--output-description=` to control the PipeWire node names. Naming an input
+device implies `--input`. Example — capture a BlackHole loopback as
+`bh.capture` and play to a specific hardware output as `hw.playback`:
+
+```
+./pw-mac start --input-device=<BlackHole-UID> --input-name=bh.capture \
+               --input-description="BlackHole Capture" \
+               --output-device=<hardware-UID> --output-name=hw.playback \
+               --output-description="Hardware Playback"
+```
+
+This is the building block for putting a DSP chain (e.g. EasyEffects)
+between system audio (routed to BlackHole as the macOS default output) and
+the real speakers. Note the bridge binds its device at startup; changing
+the macOS default device mid-session requires a restart for
+default-bound endpoints.
+
 ## How it works
 
 ```
@@ -97,7 +120,8 @@ build/                   # everything generated (gitignored)
 ## Limitations
 
 - Fixed 48 kHz / stereo (mono sources are upmixed by the graph); output and
-  input always follow the *current macOS default device*.
+  input follow the *current macOS default device*, unless specific devices
+  are bound with `--input-device=` / `--output-device=`.
 - No ALSA, V4L2, Bluetooth, JACK or D-Bus backends — PipeWire's portable
   core plus the non-Pulse client protocol only.
 - PulseAudio-protocol `load-module` builtins are unavailable on Mach-O
