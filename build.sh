@@ -139,7 +139,7 @@ ninja -C "$build/wp-build" >"$build/wp-compile.log" 2>&1 || { tail -100 "$build/
 clang -O2 -std=c11 -Wall -Wextra -Werror \
   -I"$prefix/include/pipewire-0.3" -I"$prefix/include/spa-0.2" \
   "$project/coreaudio.c" -L"$prefix/lib" -lpipewire-0.3 \
-  -framework AudioToolbox -framework CoreAudio \
+  -framework AudioToolbox -framework CoreAudio -framework CoreFoundation \
   -o "$prefix/bin/pw-coreaudio"
 codesign --force --sign - "$prefix/bin/pw-coreaudio" >/dev/null 2>&1 || true
 
