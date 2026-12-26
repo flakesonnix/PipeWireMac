@@ -245,6 +245,10 @@ def start(env, options):
     finally:
         if bridge_pid is not None:
             terminate_pid(bridge_pid)
+        # A late-starting bundle bridge (fallback race in start_bridge)
+        # would otherwise survive as an orphan holding the devices open.
+        subprocess.run(["/usr/bin/pkill", "-f", "pw-coreaudio"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for child in reversed(children):
             child.terminate()
         for child in reversed(children):
