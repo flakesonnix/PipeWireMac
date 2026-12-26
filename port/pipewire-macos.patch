@@ -1,0 +1,800 @@
+diff --git a/meson.build b/meson.build
+index 49e7bad..cf5f1a2 100644
+--- a/meson.build
++++ b/meson.build
+@@ -488,7 +488,7 @@ else
+ endif
+ 
+ # On FreeBSD and MidnightBSD, epoll-shim library is required for eventfd() and timerfd()
+-epoll_shim_dep = (host_machine.system() == 'freebsd' or host_machine.system() == 'midnightbsd'
++epoll_shim_dep = (host_machine.system() in ['freebsd', 'midnightbsd', 'darwin']
+     ? dependency('epoll-shim', required: true)
+     : dependency('', required: false))
+ 
+@@ -502,6 +502,7 @@ if not libintl_dep.found()
+     libintl_dep = dependency('intl', required: false)
+ endif
+ summary({'intl support': libintl_dep.found()}, bool_yn: true)
++cdata.set('HAVE_LIBINTL', host_machine.system() != 'darwin' or libintl_dep.found())
+ 
+ need_alsa = get_option('pipewire-alsa').enabled() or 'media-session' in get_option('session-managers')
+ alsa_dep = dependency('alsa', version : '>=1.2.6', required: need_alsa)
+diff --git a/spa/include/spa/param/audio/dsd-utils.h b/spa/include/spa/param/audio/dsd-utils.h
+index 2dab7cc..d13090f 100644
+--- a/spa/include/spa/param/audio/dsd-utils.h
++++ b/spa/include/spa/param/audio/dsd-utils.h
+@@ -11,6 +11,11 @@
+ #include <spa/param/format-utils.h>
+ #include <spa/param/audio/format.h>
+ 
++#include <errno.h>
++#ifndef ECHRNG
++#define ECHRNG ENOTRECOVERABLE
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+diff --git a/spa/include/spa/param/audio/layout-types.h b/spa/include/spa/param/audio/layout-types.h
+index 3365020..2b5ca6a 100644
+--- a/spa/include/spa/param/audio/layout-types.h
++++ b/spa/include/spa/param/audio/layout-types.h
+@@ -9,6 +9,11 @@
+ #include <spa/utils/string.h>
+ #include <spa/param/audio/layout.h>
+ 
++#include <errno.h>
++#ifndef ECHRNG
++#define ECHRNG ENOTRECOVERABLE
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+diff --git a/spa/include/spa/param/audio/raw-utils.h b/spa/include/spa/param/audio/raw-utils.h
+index 3f81b4a..d76519b 100644
+--- a/spa/include/spa/param/audio/raw-utils.h
++++ b/spa/include/spa/param/audio/raw-utils.h
+@@ -11,6 +11,11 @@
+ #include <spa/param/audio/format.h>
+ #include <spa/param/format-utils.h>
+ 
++#include <errno.h>
++#ifndef ECHRNG
++#define ECHRNG ENOTRECOVERABLE
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+diff --git a/spa/include/spa/support/log.h b/spa/include/spa/support/log.h
+index a191788..82597bc 100644
+--- a/spa/include/spa/support/log.h
++++ b/spa/include/spa/support/log.h
+@@ -337,10 +337,20 @@ SPA_API_LOG void spa_log_logtv(struct spa_log *l, enum spa_log_level level,
+  *
+  * \since 1.1.0
+  */
++#if defined(__APPLE__)
++#define SPA_LOG_TOPIC_REGISTER(v) \
++	__attribute__((used)) \
++	static struct spa_log_topic * const spa_log_topic_export_##v = &v
++#elif defined(__ELF__)
+ #define SPA_LOG_TOPIC_REGISTER(v)		      \
+ 	__attribute__((used)) __attribute__((retain)) \
+ 	__attribute__((section("spa_log_topic"))) __attribute__((aligned(__alignof__(struct spa_log_topic *)))) \
+ 	static struct spa_log_topic * const spa_log_topic_export_##v = &v
++#else
++#define SPA_LOG_TOPIC_REGISTER(v) \
++	__attribute__((used)) \
++	static struct spa_log_topic * const spa_log_topic_export_##v = &v
++#endif
+ 
+ /**
+  * Define and magically register a \ref spa_log_topic
+@@ -366,10 +376,18 @@ SPA_API_LOG void spa_log_logtv(struct spa_log *l, enum spa_log_level level,
+  *
+  * \since 1.1.0
+  */
++#if defined(__APPLE__)
++/* Mach-O has no ELF __start_/__stop_ section symbols; log-topic filtering
++ * by plugin is unavailable, but logging itself works. */
++#define SPA_LOG_TOPIC_ENUM_DEFINE_REGISTERED \
++	static struct spa_log_topic * const spa_empty_log_topics[] = { NULL }; \
++	SPA_LOG_TOPIC_ENUM_DEFINE(spa_empty_log_topics, spa_empty_log_topics)
++#else
+ #define SPA_LOG_TOPIC_ENUM_DEFINE_REGISTERED \
+ 	extern struct spa_log_topic * const __start_spa_log_topic[]; \
+ 	extern struct spa_log_topic * const __stop_spa_log_topic[]; \
+ 	SPA_LOG_TOPIC_ENUM_DEFINE(__start_spa_log_topic, __stop_spa_log_topic)
++#endif
+ 
+ /** \fn spa_log_error */
+ 
+diff --git a/spa/include/spa/utils/endian.h b/spa/include/spa/utils/endian.h
+index 2d002d4..bb67e8b 100644
+--- a/spa/include/spa/utils/endian.h
++++ b/spa/include/spa/utils/endian.h
+@@ -5,7 +5,15 @@
+ #ifndef SPA_ENDIAN_H
+ #define SPA_ENDIAN_H
+ 
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
++#if defined(__APPLE__)
++#include <libkern/OSByteOrder.h>
++#define __LITTLE_ENDIAN __ORDER_LITTLE_ENDIAN__
++#define __BIG_ENDIAN __ORDER_BIG_ENDIAN__
++#define __BYTE_ORDER __BYTE_ORDER__
++#define bswap_16 OSSwapInt16
++#define bswap_32 OSSwapInt32
++#define bswap_64 OSSwapInt64
++#elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+ #include <sys/endian.h>
+ #define bswap_16 bswap16
+ #define bswap_32 bswap32
+diff --git a/spa/plugins/support/cpu.c b/spa/plugins/support/cpu.c
+index c2c419f..1bd75da 100644
+--- a/spa/plugins/support/cpu.c
++++ b/spa/plugins/support/cpu.c
+@@ -12,7 +12,7 @@
+ #include <sched.h>
+ #include <fcntl.h>
+ 
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__MidnightBSD__)
+ #include <sys/sysctl.h>
+ #endif
+ 
+@@ -92,7 +92,7 @@ impl_cpu_force_flags(void *object, uint32_t flags)
+ 	return 0;
+ }
+ 
+-#ifndef __FreeBSD__
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static uint32_t get_count(struct impl *this)
+ {
+ 	cpu_set_t cpuset;
+@@ -104,7 +104,7 @@ static uint32_t get_count(struct impl *this)
+ #else
+ static uint32_t get_count(struct impl *this)
+ {
+-	static const int mib[] = {CTL_HW, HW_NCPU};
++	static int mib[] = {CTL_HW, HW_NCPU};
+ 	int r;
+ 	size_t rSize = sizeof(r);
+ 	if(-1 == sysctl(mib, 2, &r, &rSize, 0, 0))
+diff --git a/spa/plugins/support/loop.c b/spa/plugins/support/loop.c
+index e5e4984..fd19d8d 100644
+--- a/spa/plugins/support/loop.c
++++ b/spa/plugins/support/loop.c
+@@ -1390,7 +1390,9 @@ impl_init(const struct spa_handle_factory *factory,
+ 	pthread_mutexattr_destroy(&attr);
+ 
+ 	CHECK(pthread_condattr_init(&cattr), error_exit_free_mutex);
++#ifndef __APPLE__
+ 	CHECK(pthread_condattr_setclock(&cattr, CLOCK_REALTIME), error_exit_free_mutex);
++#endif
+ 
+ 	CHECK(pthread_cond_init(&impl->cond, &cattr), error_exit_free_mutex);
+ 	CHECK(pthread_cond_init(&impl->accept_cond, &cattr), error_exit_free_mutex);
+diff --git a/spa/plugins/support/system.c b/spa/plugins/support/system.c
+index 767e0b4..26931ef 100644
+--- a/spa/plugins/support/system.c
++++ b/spa/plugins/support/system.c
+@@ -13,6 +13,10 @@
+ #include <sys/timerfd.h>
+ #include <sys/eventfd.h>
+ #include <sys/signalfd.h>
++#ifdef __APPLE__
++#include <sys/socket.h>
++#include <sys/un.h>
++#endif
+ 
+ #include <spa/support/log.h>
+ #include <spa/support/system.h>
+@@ -190,6 +194,38 @@ static int impl_timerfd_read(void *object, int fd, uint64_t *expirations)
+ /* events */
+ static int impl_eventfd_create(void *object, int flags)
+ {
++#ifdef __APPLE__
++	/* Unlike a kqueue-based eventfd, a connected Unix socket can be
++	 * passed over SCM_RIGHTS and written to by another process. */
++	char dir[] = "/tmp/pw-event-XXXXXXXX";
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	int error, fd;
++
++	/* Semaphore mode is indistinguishable from counter mode here: each
++	 * write is one datagram and each read consumes one datagram. */
++	if (mkdtemp(dir) == NULL)
++		return -errno;
++	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/wake", dir);
++	fd = socket(AF_UNIX, SOCK_DGRAM |
++			(flags & SPA_FD_CLOEXEC ? SOCK_CLOEXEC : 0) |
++			(flags & SPA_FD_NONBLOCK ? SOCK_NONBLOCK : 0), 0);
++	if (fd < 0) {
++		error = -errno;
++		rmdir(dir);
++		return error;
++	}
++	error = 0;
++	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
++	    connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++		error = -errno;
++	unlink(addr.sun_path);
++	rmdir(dir);
++	if (error < 0) {
++		close(fd);
++		return error;
++	}
++	return fd;
++#else
+ 	struct impl *impl = object;
+ 	int fl = 0, res, err;
+ 	if (flags & SPA_FD_CLOEXEC)
+@@ -202,19 +238,33 @@ static int impl_eventfd_create(void *object, int flags)
+ 	err = -errno; /* save errno in case it is overwritten before return */
+ 	spa_log_debug(impl->log, "%p: new fd:%d", impl, res);
+ 	return res < 0 ? err : res;
++#endif
+ }
+ 
+ static int impl_eventfd_write(void *object, int fd, uint64_t count)
+ {
++#ifdef __APPLE__
++	if (send(fd, &count, sizeof(count), 0) != sizeof(count))
++		return -errno;
++#else
+ 	if (write(fd, &count, sizeof(uint64_t)) != sizeof(uint64_t))
+ 		return -errno;
++#endif
+ 	return 0;
+ }
+ 
+ static int impl_eventfd_read(void *object, int fd, uint64_t *count)
+ {
++#ifdef __APPLE__
++	uint64_t next;
++	if (recv(fd, count, sizeof(*count), 0) != sizeof(*count))
++		return -errno;
++	while (recv(fd, &next, sizeof(next), MSG_DONTWAIT) == sizeof(next))
++		*count += next;
++#else
+ 	if (read(fd, count, sizeof(uint64_t)) != sizeof(uint64_t))
+ 		return -errno;
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/spa/tests/benchmark-aec.c b/spa/tests/benchmark-aec.c
+index 3ac0fc6..fc63ad6 100644
+--- a/spa/tests/benchmark-aec.c
++++ b/spa/tests/benchmark-aec.c
+@@ -6,7 +6,11 @@
+ 
+ #include <dlfcn.h>
+ #include <fcntl.h>
++#ifdef __linux__
+ #include <linux/limits.h>
++#else
++#include <limits.h>
++#endif
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <stdio.h>
+diff --git a/src/modules/meson.build b/src/modules/meson.build
+index 59f46ae..64300bb 100644
+--- a/src/modules/meson.build
++++ b/src/modules/meson.build
+@@ -188,6 +188,7 @@ pipewire_module_profiler = shared_library('pipewire-module-profiler',
+   dependencies : [spa_dep, mathlib, dl_lib, pipewire_dep],
+ )
+ 
++if host_machine.system() != 'darwin'
+ pipewire_module_rt = shared_library('pipewire-module-rt', [ 'module-rt.c' ],
+   include_directories : [configinc],
+   install : true,
+@@ -195,6 +196,7 @@ pipewire_module_rt = shared_library('pipewire-module-rt', [ 'module-rt.c' ],
+   install_rpath: modules_install_dir,
+   dependencies : [dbus_dep, mathlib, dl_lib, pipewire_dep],
+ )
++endif
+ 
+ build_module_rtkit = dbus_dep.found() and (get_option('legacy-rtkit') == true)
+ if build_module_rtkit
+diff --git a/src/modules/module-avb/stream.c b/src/modules/module-avb/stream.c
+index c6307db..012b388 100644
+--- a/src/modules/module-avb/stream.c
++++ b/src/modules/module-avb/stream.c
+@@ -363,7 +363,13 @@ static int setup_socket(struct stream *stream)
+ 
+ 	spa_zero(req);
+ 	snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", server->ifname);
+-	res = ioctl(fd, SIOCGIFINDEX, &req);
++	#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
++		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	if (res < 0) {
+ 		pw_log_error("SIOCGIFINDEX %s failed: %m", server->ifname);
+ 		res = -errno;
+diff --git a/src/modules/module-netjack2-manager.c b/src/modules/module-netjack2-manager.c
+index a9af6a9..1f338d0 100644
+--- a/src/modules/module-netjack2-manager.c
++++ b/src/modules/module-netjack2-manager.c
+@@ -883,7 +883,13 @@ static int make_announce_socket(struct sockaddr_storage *sa, socklen_t salen,
+ 	spa_zero(req);
+ 	if (ifname) {
+ 		snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", ifname);
++		#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
+ 		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	        if (res < 0)
+ 	                pw_log_warn("SIOCGIFINDEX %s failed: %m", ifname);
+ 	}
+diff --git a/src/modules/module-protocol-native/connection.c b/src/modules/module-protocol-native/connection.c
+index b415251..4605937 100644
+--- a/src/modules/module-protocol-native/connection.c
++++ b/src/modules/module-protocol-native/connection.c
+@@ -218,10 +218,13 @@ static int refill_buffer(struct pw_protocol_native_connection *conn, struct buff
+ 	msg.msg_iovlen = 1;
+ 	msg.msg_control = &cmsgbuf;
+ 	msg.msg_controllen = sizeof(cmsgbuf);
+-	msg.msg_flags = MSG_CMSG_CLOEXEC | MSG_DONTWAIT;
++	int recv_flags = MSG_DONTWAIT;
++#ifdef MSG_CMSG_CLOEXEC
++	recv_flags |= MSG_CMSG_CLOEXEC;
++#endif
+ 
+ 	while (true) {
+-		len = recvmsg(conn->fd, &msg, msg.msg_flags);
++		len = recvmsg(conn->fd, &msg, recv_flags);
+ 		if (msg.msg_flags & MSG_CTRUNC)
+ 			goto cmsgs_truncated;
+ 		if (len == 0 && avail != 0)
+@@ -248,6 +251,10 @@ static int refill_buffer(struct pw_protocol_native_connection *conn, struct buff
+ 		if (n_fds + buf->n_fds > MAX_FDS)
+ 			goto too_many_fds;
+ 		for (i = 0; i < n_fds; i++) {
++#ifndef MSG_CMSG_CLOEXEC
++			if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0)
++				goto too_many_fds;
++#endif
+ 			pw_log_debug("connection %p: buffer:%p got fd:%d", conn, buf, fds[i]);
+ 			buf->fds[buf->n_fds++] = fds[i];
+ 		}
+diff --git a/src/modules/module-protocol-native.c b/src/modules/module-protocol-native.c
+index d7e565d..980072e 100644
+--- a/src/modules/module-protocol-native.c
++++ b/src/modules/module-protocol-native.c
+@@ -599,10 +599,16 @@ static struct client_data *client_new(struct server *s, int fd)
+ 	struct client_data *this;
+ 	struct pw_impl_client *client;
+ 	struct pw_protocol *protocol = s->this.protocol;
++#if defined(__APPLE__)
++	uid_t uid;
++	gid_t gid;
++	pid_t pid;
++	socklen_t len = sizeof(pid);
++#elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+ 	socklen_t len;
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
+ 	struct xucred xucred;
+ #else
++	socklen_t len;
+ 	struct ucred ucred;
+ #endif
+ 	struct pw_context *context = protocol->context;
+@@ -649,6 +655,13 @@ static struct client_data *client_new(struct server *s, int fd)
+ 					(int)len, buffer);
+ 		}
+ 	}
++#elif defined(__APPLE__)
++	if (getpeereid(fd, &uid, &gid) == 0) {
++		pw_properties_setf(props, PW_KEY_SEC_UID, "%u", uid);
++		pw_properties_setf(props, PW_KEY_SEC_GID, "%u", gid);
++	}
++	if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0)
++		pw_properties_setf(props, PW_KEY_SEC_PID, "%d", pid);
+ #elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+ 	len = sizeof(xucred);
+ 	if (getsockopt(fd, 0, LOCAL_PEERCRED, &xucred, &len) < 0) {
+diff --git a/src/modules/module-protocol-pulse/message-handler.c b/src/modules/module-protocol-pulse/message-handler.c
+index b44d4f4..cdf706e 100644
+--- a/src/modules/module-protocol-pulse/message-handler.c
++++ b/src/modules/module-protocol-pulse/message-handler.c
+@@ -6,7 +6,9 @@
+ #include <stdio.h>
+ 
+ #include <regex.h>
++#ifndef __APPLE__
+ #include <malloc.h>
++#endif
+ 
+ #include <spa/param/props.h>
+ #include <spa/pod/builder.h>
+diff --git a/src/modules/module-protocol-pulse/module.c b/src/modules/module-protocol-pulse/module.c
+index 35b5c99..04814df 100644
+--- a/src/modules/module-protocol-pulse/module.c
++++ b/src/modules/module-protocol-pulse/module.c
+@@ -300,6 +300,11 @@ void audioinfo_to_properties(struct spa_audio_info_raw *info, struct pw_properti
+ 
+ const struct module_info *module_info_next(struct impl *impl, const struct module_info *info)
+ {
++#ifdef __APPLE__
++	(void)impl;
++	(void)info;
++	return NULL;
++#else
+ 	extern const struct module_info __start_pw_mod_pulse_modules[];
+ 	extern const struct module_info __stop_pw_mod_pulse_modules[];
+ 
+@@ -310,6 +315,7 @@ const struct module_info *module_info_next(struct impl *impl, const struct modul
+ 	if (info == __stop_pw_mod_pulse_modules)
+ 		return NULL;
+ 	return info;
++#endif
+ }
+ 
+ const struct module_info *module_info_find(struct impl *impl, const char *name)
+diff --git a/src/modules/module-protocol-pulse/module.h b/src/modules/module-protocol-pulse/module.h
+index 6bae8d9..1c36977 100644
+--- a/src/modules/module-protocol-pulse/module.h
++++ b/src/modules/module-protocol-pulse/module.h
+@@ -32,12 +32,21 @@ struct module_info {
+ 	size_t data_size;
+ };
+ 
++#ifdef __APPLE__
++/* No ELF section registry on Mach-O: pulse load-module commands for the
++ * built-in modules are unavailable, the core protocol still works. */
++#define DEFINE_MODULE_INFO(name)					\
++	__attribute__((used))						\
++	__attribute__((aligned(__alignof__(struct module_info))))	\
++	const struct module_info name
++#else
+ #define DEFINE_MODULE_INFO(name)					\
+ 	__attribute__((used))						\
+ 	__attribute__((retain))						\
+ 	__attribute__((section("pw_mod_pulse_modules")))		\
+ 	__attribute__((aligned(__alignof__(struct module_info))))	\
+ 	const struct module_info name
++#endif
+ 
+ struct module_events {
+ #define VERSION_MODULE_EVENTS	0
+diff --git a/src/modules/module-protocol-pulse/utils.c b/src/modules/module-protocol-pulse/utils.c
+index e6b24e7..ae481fa 100644
+--- a/src/modules/module-protocol-pulse/utils.c
++++ b/src/modules/module-protocol-pulse/utils.c
+@@ -18,6 +18,9 @@
+ #ifdef HAVE_SYS_VFS_H
+ #include <sys/vfs.h>
+ #endif
++#ifdef __APPLE__
++#include <sys/mount.h>
++#endif
+ #ifdef HAVE_PWD_H
+ #include <pwd.h>
+ #endif
+diff --git a/src/modules/module-rtp-sap.c b/src/modules/module-rtp-sap.c
+index ae38a71..5fd83d4 100644
+--- a/src/modules/module-rtp-sap.c
++++ b/src/modules/module-rtp-sap.c
+@@ -502,7 +502,13 @@ static int make_recv_socket(struct sockaddr_storage *sa, socklen_t salen,
+ 	spa_zero(req);
+ 	if (ifname) {
+ 		snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", ifname);
++		#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
+ 		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	        if (res < 0)
+ 	                pw_log_warn("SIOCGIFINDEX %s failed: %m", ifname);
+ 	}
+diff --git a/src/modules/module-rtp-session.c b/src/modules/module-rtp-session.c
+index 63470c5..0510464 100644
+--- a/src/modules/module-rtp-session.c
++++ b/src/modules/module-rtp-session.c
+@@ -1097,7 +1097,13 @@ static int make_socket(const struct sockaddr_storage* sa, socklen_t salen,
+ 	spa_zero(req);
+ 	if (ifname) {
+ 		snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", ifname);
++		#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
+ 		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	        if (res < 0)
+ 	                pw_log_warn("SIOCGIFINDEX %s failed: %m", ifname);
+ 	}
+diff --git a/src/modules/module-rtp-source.c b/src/modules/module-rtp-source.c
+index 20470dd..daa3f4c 100644
+--- a/src/modules/module-rtp-source.c
++++ b/src/modules/module-rtp-source.c
+@@ -507,7 +507,13 @@ static int make_socket(const struct sockaddr* sa, socklen_t salen, char *ifname,
+ 	spa_zero(req);
+ 	if (ifname) {
+ 		snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", ifname);
++		#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
+ 		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	        if (res < 0)
+ 	                pw_log_warn("SIOCGIFINDEX %s failed: %m", ifname);
+ 	}
+diff --git a/src/modules/module-vban-recv.c b/src/modules/module-vban-recv.c
+index 2ee7243..d6bde03 100644
+--- a/src/modules/module-vban-recv.c
++++ b/src/modules/module-vban-recv.c
+@@ -234,7 +234,13 @@ static int make_socket(const struct sockaddr* sa, socklen_t salen, char *ifname)
+ 	spa_zero(req);
+ 	if (ifname) {
+ 		snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", ifname);
++		#ifdef __APPLE__
++		req.ifr_ifindex = if_nametoindex(req.ifr_name);
++		res = req.ifr_ifindex ? 0 : -1;
++		if (res < 0) errno = ENODEV;
++		#else
+ 		res = ioctl(fd, SIOCGIFINDEX, &req);
++		#endif
+ 	        if (res < 0)
+ 	                pw_log_warn("SIOCGIFINDEX %s failed: %m", ifname);
+ 	}
+diff --git a/src/pipewire/conf.c b/src/pipewire/conf.c
+index ccd4307..0a8eb35 100644
+--- a/src/pipewire/conf.c
++++ b/src/pipewire/conf.c
+@@ -339,7 +339,11 @@ static int open_write_dir(char *path, int size, const char *prefix)
+ 	}
+ 	return -ENOENT;
+ found:
++#ifdef __APPLE__
++	if ((res = open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)) < 0) {
++#else
+ 	if ((res = open(path, O_CLOEXEC | O_DIRECTORY | O_PATH)) < 0) {
++#endif
+ 		pw_log_error("Can't open state directory %s: %m", path);
+ 		return -errno;
+ 	}
+diff --git a/src/pipewire/context.c b/src/pipewire/context.c
+index 82ce4c0..7fea64c 100644
+--- a/src/pipewire/context.c
++++ b/src/pipewire/context.c
+@@ -344,6 +344,12 @@ static int adjust_rlimit(int resource, const char *name, int value)
+ 
+ static int adjust_rlimits(const struct spa_dict *dict)
+ {
++#ifdef __APPLE__
++	/* macOS has no RLIMIT_RTPRIO/NICE/MEMLOCK equivalents to apply here;
++	 * RT scheduling is handled by the CoreAudio bridge instead. */
++	(void)dict;
++	return 0;
++#else
+ 	const struct spa_dict_item *it;
+ 	static const char* rlimit_table[] = {
+ 		[RLIMIT_AS]         = "as",
+@@ -381,6 +387,7 @@ static int adjust_rlimits(const struct spa_dict *dict)
+ 		}
+ 	}
+ 	return 0;
++#endif
+ }
+ 
+ /** Create a new context object
+diff --git a/src/pipewire/impl-module.c b/src/pipewire/impl-module.c
+index d670f88..c5625ad 100644
+--- a/src/pipewire/impl-module.c
++++ b/src/pipewire/impl-module.c
+@@ -42,7 +42,11 @@ static char *find_module(const char *path, const char *name, int level)
+ 	struct stat s;
+ 	int res;
+ 
++#ifdef __APPLE__
++	filename = spa_aprintf("%s/%s.dylib", path, name);
++#else
+ 	filename = spa_aprintf("%s/%s.so", path, name);
++#endif
+ 	if (filename == NULL)
+ 		return NULL;
+ 
+diff --git a/src/pipewire/impl-node.c b/src/pipewire/impl-node.c
+index 577dfa5..e437a6d 100644
+--- a/src/pipewire/impl-node.c
++++ b/src/pipewire/impl-node.c
+@@ -10,7 +10,9 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <time.h>
++#ifndef __APPLE__
+ #include <malloc.h>
++#endif
+ #include <limits.h>
+ 
+ #include <spa/support/system.h>
+diff --git a/src/pipewire/mem.c b/src/pipewire/mem.c
+index 3072c99..cc7a19a 100644
+--- a/src/pipewire/mem.c
++++ b/src/pipewire/mem.c
+@@ -26,8 +26,7 @@
+ PW_LOG_TOPIC_EXTERN(log_mem);
+ #define PW_LOG_TOPIC_DEFAULT log_mem
+ 
+-#if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__) \
+-       && !defined(HAVE_MEMFD_CREATE)
++#if defined(__linux__) && !defined(HAVE_MEMFD_CREATE)
+ /*
+  * No glibc wrappers exist for memfd_create(2), so provide our own.
+  *
+@@ -561,6 +560,17 @@ struct pw_memblock * pw_mempool_alloc(struct pw_mempool *pool, enum pw_memblock_
+ 		pw_log_error("%p: Failed to create memfd: %m", pool);
+ 		goto error_free;
+ 	}
++#elif defined(__APPLE__)
++	char filename[] = "/tmp/pw-mem-XXXXXXXX";
++	b->this.fd = mkstemp(filename);
++	if (b->this.fd == -1) {
++		res = -errno;
++		goto error_free;
++	}
++	if (unlink(filename) < 0 || fcntl(b->this.fd, F_SETFD, FD_CLOEXEC) < 0) {
++		res = -errno;
++		goto error_close;
++	}
+ #elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+ 	b->this.fd = shm_open(SHM_ANON, O_CREAT | O_RDWR | O_CLOEXEC, 0);
+ 	if (b->this.fd == -1) {
+diff --git a/src/pipewire/pipewire.c b/src/pipewire/pipewire.c
+index 89d0518..61d1555 100644
+--- a/src/pipewire/pipewire.c
++++ b/src/pipewire/pipewire.c
+@@ -7,7 +7,7 @@
+ #include <unistd.h>
+ #include <limits.h>
+ #include <stdio.h>
+-#if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__)
++#ifdef __linux__
+ #include <sys/prctl.h>
+ #endif
+ #include <pwd.h>
+@@ -16,7 +16,9 @@
+ #include <pthread.h>
+ 
+ #include <locale.h>
++#ifdef HAVE_LIBINTL
+ #include <libintl.h>
++#endif
+ 
+ #include <valgrind/valgrind.h>
+ 
+@@ -102,7 +104,11 @@ open_plugin(struct registry *registry,
+ 	spa_handle_factory_enum_func_t enum_func;
+ 	int res;
+ 
++#ifdef __APPLE__
++        if ((res = spa_scnprintf(filename, sizeof(filename), "%.*s/%s.dylib", (int)len, path, lib)) < 0)
++#else
+         if ((res = spa_scnprintf(filename, sizeof(filename), "%.*s/%s.so", (int)len, path, lib)) < 0)
++#endif
+ 		goto error_out;
+ 
+ 	if ((plugin = find_plugin(registry, filename)) != NULL) {
+@@ -395,20 +401,30 @@ const char *pw_get_domain(void)
+ static const char *i18n_text(void *object, const char *msgid)
+ {
+ 	struct support *support = object;
++#ifdef HAVE_LIBINTL
+ 	return dgettext(support->i18n_domain, msgid);
++#else
++	return msgid;
++#endif
+ }
+ 
+ static const char *i18n_ntext(void *object, const char *msgid, const char *msgid_plural,
+ 		unsigned long int n)
+ {
+ 	struct support *support = object;
++#ifdef HAVE_LIBINTL
+ 	return dngettext(support->i18n_domain, msgid, msgid_plural, n);
++#else
++	return n == 1 ? msgid : msgid_plural;
++#endif
+ }
+ 
+ static void init_i18n(struct support *support)
+ {
++#ifdef HAVE_LIBINTL
+ 	bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR);
+ 	bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8");
++#endif
+ 	pw_set_domain(GETTEXT_PACKAGE);
+ }
+ 
+@@ -683,7 +699,11 @@ static void init_prgname(void)
+ 		}
+ 	}
+ #endif
+-#if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__)
++#ifdef __APPLE__
++	prgname = (char *)getprogname();
++	if (prgname)
++		return;
++#elif defined(__linux__)
+ 	{
+ 		if (prctl(PR_GET_NAME, (unsigned long) name, 0, 0, 0) == 0) {
+ 			prgname = name;
+diff --git a/src/pipewire/private.h b/src/pipewire/private.h
+index 72421d8..5227e43 100644
+--- a/src/pipewire/private.h
++++ b/src/pipewire/private.h
+@@ -24,7 +24,7 @@
+ extern "C" {
+ #endif
+ 
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__) || defined(__GNU__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__MidnightBSD__) || defined(__GNU__)
+ struct ucred {
+ };
+ #endif
+diff --git a/src/pipewire/thread.c b/src/pipewire/thread.c
+index 3af0b4a..8c9df61 100644
+--- a/src/pipewire/thread.c
++++ b/src/pipewire/thread.c
+@@ -29,6 +29,7 @@ do {									\
+ 	}								\
+ } while(false);
+ 
++#ifndef __APPLE__
+ static int parse_affinity(const char *affinity, cpu_set_t *set)
+ {
+ 	struct spa_json it[1];
+@@ -44,6 +45,7 @@ static int parse_affinity(const char *affinity, cpu_set_t *set)
+         }
+ 	return 0;
+ }
++#endif
+ 
+ SPA_EXPORT
+ void *pw_thread_fill_attr(const struct spa_dict *props, void *_attr)
+@@ -80,9 +82,15 @@ int pthread_setname_np(pthread_t thread, const char *name) { return 0; }
+ 
+ static int thread_setaffinity(pthread_t thread, const char *affinity)
+ {
++#ifdef __APPLE__
++	(void)thread;
++	(void)affinity;
++	return 0;
++#else
+ 	cpu_set_t set;
+ 	parse_affinity(affinity, &set);
+ 	return -pthread_setaffinity_np(thread, sizeof(set), &set);
++#endif
+ }
+ 
+ static struct spa_thread *impl_create(void *object,
+@@ -114,9 +122,11 @@ static struct spa_thread *impl_create(void *object,
+ 		return NULL;
+ 	}
+ 	if (props) {
++#ifndef __APPLE__
+ 		if ((str = spa_dict_lookup(props, SPA_KEY_THREAD_NAME)) != NULL &&
+ 		    (err = pthread_setname_np(pt, str)) != 0)
+ 			pw_log_warn("pthread_setname error: %s", strerror(err));
++#endif
+ 		if ((str = spa_dict_lookup(props, SPA_KEY_THREAD_AFFINITY)) != NULL &&
+ 		    (err = thread_setaffinity(pt, str)) != 0)
+ 			pw_log_warn("pthread_setaffinity error: %s", strerror(-err));

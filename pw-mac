@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parent
+PREFIX = ROOT / "build" / "prefix"
+BIN = PREFIX / "bin"
+
+
+def environment():
+    override = os.environ.get("PW_MAC_RUNTIME_DIR")
+    if override is None:
+        override = subprocess.check_output(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True
+        ).strip() + "/pw-mac"
+    runtime = Path(override).absolute()
+    if len(os.fsencode(runtime / "pipewire-0")) >= 104:
+        raise RuntimeError("Unix socket path too long; set a shorter PW_MAC_RUNTIME_DIR.")
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    mode = runtime.lstat()
+    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+        raise RuntimeError(f"{runtime} must be a private directory owned by this user.")
+
+    return dict(
+        os.environ,
+        # Installed plugins reference @rpath/libepoll-shim and WirePlumber
+        # references @rpath/libglib without an LC_RPATH; the fallback path
+        # resolves the locally built libraries and the prebuilt conda glib.
+        DYLD_FALLBACK_LIBRARY_PATH=":".join(
+            str(p) for p in (PREFIX / "lib", ROOT / "build" / "conda" / "lib")
+            if p.is_dir()
+        ),
+        PATH=f"{BIN}:{os.environ.get('PATH', os.defpath)}",
+        PIPEWIRE_RUNTIME_DIR=str(runtime),
+        PIPEWIRE_REMOTE="pipewire-0",
+        PIPEWIRE_CONFIG_DIR=str(PREFIX / "share" / "pipewire"),
+        PIPEWIRE_MODULE_DIR=str(PREFIX / "lib" / "pipewire-0.3"),
+        SPA_PLUGIN_DIR=str(PREFIX / "lib" / "spa-0.2"),
+        WIREPLUMBER_CONFIG_DIR=str(PREFIX / "share" / "wireplumber"),
+        WIREPLUMBER_DATA_DIR=str(PREFIX / "share" / "wireplumber"),
+        WIREPLUMBER_MODULE_DIR=str(PREFIX / "lib" / "wireplumber-0.5"),
+        XDG_STATE_HOME=str(ROOT / "build" / "state"),
+    )
+
+
+def socket_ready(path):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(0.1)
+        try:
+            sock.connect(str(path))
+            return True
+        except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
+            return False
+
+
+def require_running(children):
+    for child in children:
+        status = child.poll()
+        if status is not None:
+            raise RuntimeError(f"{Path(child.args[0]).name} exited with status {status}.")
+
+
+def wait_for(check, children, name):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        require_running(children)
+        if check():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for {name}.")
+
+
+def nodes_ready(env, options):
+    try:
+        result = subprocess.run(
+            [BIN / "pw-dump"], env=env, capture_output=True, text=True, timeout=1
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    if result.returncode:
+        return False
+    objects = json.loads(result.stdout)
+    names = {obj.get("info", {}).get("props", {}).get("node.name") for obj in objects}
+    metadata = {entry.get("key") for obj in objects for entry in obj.get("metadata", [])}
+    return (
+        (options == ["--input-only"] or
+         ("coreaudio.output" in names and "default.audio.sink" in metadata))
+        and (not options or
+             ("coreaudio.input" in names and "default.audio.source" in metadata))
+    )
+
+
+def terminate_pid(pid):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done = pid
+        if done:
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def start_bridge(env, options):
+    bundle = PREFIX / "PipeWireCoreAudio.app"
+    exe = bundle / "Contents/MacOS/pw-coreaudio"
+    if bundle.is_dir() and exe.is_file():
+        # LaunchServices does not inherit our environment; the bundle's
+        # launcher script takes the runtime dir as its first argument.
+        subprocess.run(
+            ["/usr/bin/open", "-n", "-a", str(bundle), "--args",
+             env["PIPEWIRE_RUNTIME_DIR"], *options],
+            env=env, check=False,
+        )
+        pattern = "PipeWireCoreAudio.app/Contents/MacOS/pw-coreaudio"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            found = subprocess.run(
+                ["/usr/bin/pgrep", "-f", pattern], capture_output=True, text=True
+            )
+            pids = [int(line) for line in found.stdout.splitlines() if line.isdigit()]
+            if pids:
+                return pids[0]
+            time.sleep(0.2)
+        raise RuntimeError("pw-coreaudio did not start from its app bundle.")
+    return subprocess.Popen(
+        [BIN / "pw-coreaudio", *options], env=env, start_new_session=True
+    ).pid
+
+
+def start(env, options):
+    if options not in ([], ["--input"], ["--input-only"]):
+        raise RuntimeError("Usage: pw-mac start [--input | --input-only]")
+    if os.getuid() == 0:
+        raise RuntimeError("Run the bridge as your macOS desktop user.")
+    for app in ("pipewire", "wireplumber", "pw-coreaudio"):
+        if not (BIN / app).is_file():
+            raise RuntimeError("Build the bridge with ./build.sh first.")
+
+    runtime = Path(env["PIPEWIRE_RUNTIME_DIR"])
+    lock = os.open(runtime / "bridge.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    children = []
+    bridge_pid = None
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("The bridge is already running.") from None
+        endpoint = runtime / "pipewire-0"
+        if socket_ready(endpoint):
+            raise RuntimeError(f"A PipeWire server already listens on {endpoint}.")
+
+        children.append(subprocess.Popen([BIN / "pipewire"], env=env, start_new_session=True))
+        wait_for(lambda: stopping or socket_ready(endpoint), children, "the PipeWire socket")
+        if stopping:
+            return
+        children.append(subprocess.Popen(
+            [BIN / "wireplumber", "-p", "macos"], env=env, start_new_session=True))
+        bridge_pid = start_bridge(env, options)
+
+        def bridge_alive():
+            if bridge_pid is None:
+                return True
+            try:
+                os.kill(bridge_pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
+        def ready():
+            return stopping or (bridge_alive() and nodes_ready(env, options))
+
+        wait_for(ready, children, "Core Audio routing")
+        if not stopping:
+            print(f"PipeWire ready: {endpoint}", flush=True)
+        while not stopping:
+            require_running(children)
+            if not bridge_alive():
+                raise RuntimeError("pw-coreaudio exited unexpectedly.")
+            time.sleep(0.2)
+    finally:
+        if bridge_pid is not None:
+            terminate_pid(bridge_pid)
+        for child in reversed(children):
+            child.terminate()
+        for child in reversed(children):
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        os.close(lock)
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: pw-mac start [--input | --input-only]\n"
+              "       pw-mac run COMMAND [ARGS...]\n"
+              "       pw-mac pw-play|pw-record|pw-link|pw-dump|wpctl [ARGS...]")
+        return
+    env = environment()
+    command, *options = args
+    if command == "start":
+        start(env, options)
+    elif command == "run":
+        if not options:
+            raise RuntimeError("Usage: pw-mac run COMMAND [ARGS...]")
+        os.execvpe(options[0], options, env)
+    elif command.startswith("pw-") or command == "wpctl":
+        os.execve(BIN / command, args, env)
+    else:
+        raise RuntimeError(f"Unknown command: {command}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"pw-mac: {error}")

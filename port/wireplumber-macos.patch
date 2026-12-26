@@ -1,0 +1,38 @@
+diff --git a/lib/wp/base-dirs.c b/lib/wp/base-dirs.c
+index 70c4db9..a782ef0 100644
+--- a/lib/wp/base-dirs.c
++++ b/lib/wp/base-dirs.c
+@@ -40,10 +40,15 @@ make_path (guint flags, const gchar *basedir, const gchar *subdir,
+     g_autofree gchar *dirname = g_path_get_dirname (filename);
+     const gchar *prefix = "";
+     const gchar *suffix = "";
++#ifdef __APPLE__
++    const gchar *extension = ".dylib";
++#else
++    const gchar *extension = ".so";
++#endif
+     if (!g_str_has_prefix (basename, "lib"))
+       prefix = "lib";
+-    if (!g_str_has_suffix (basename, ".so"))
+-      suffix = ".so";
++    if (!g_str_has_suffix (basename, extension))
++      suffix = extension;
+     full_filename = g_strconcat (dirname, G_DIR_SEPARATOR_S,
+                                  prefix, basename, suffix, NULL);
+     filename = full_filename;
+diff --git a/lib/wp/log.c b/lib/wp/log.c
+index 084f3ad..6ae3f1d 100644
+--- a/lib/wp/log.c
++++ b/lib/wp/log.c
+@@ -777,7 +777,11 @@ wp_log_fields_write_to_journal (WpLogFields *lf)
+   g_autofree gchar *full_message = NULL;
+   const gchar *message = lf->message ? lf->message : "";
+   g_autofree gchar *pid = g_strdup_printf("%d", getpid());
++#ifdef __APPLE__
++  g_autofree gchar *tid = g_strdup_printf("%d", getpid());
++#else
+   g_autofree gchar *tid = g_strdup_printf("%d", gettid());
++#endif
+ #ifdef HAS_SHORT_NAME
+   const gchar *syslog_identifier = program_invocation_short_name;
+ #else
