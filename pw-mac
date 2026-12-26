@@ -166,7 +166,7 @@ def start_bridge(env, options):
             env=env, check=False,
         )
         pattern = "PipeWireCoreAudio.app/Contents/MacOS/pw-coreaudio"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             found = subprocess.run(
                 ["/usr/bin/pgrep", "-f", pattern], capture_output=True, text=True
@@ -175,7 +175,11 @@ def start_bridge(env, options):
             if pids:
                 return pids[0]
             time.sleep(0.2)
-        raise RuntimeError("pw-coreaudio did not start from its app bundle.")
+        # LaunchServices refuses (or silently mis-handles) app bundles nested
+        # inside another .app; fall back to launching the binary directly.
+        # Microphone TCC is then attributed to the launching process/app.
+        print("pw-mac: app-bundle bridge did not start; launching pw-coreaudio directly.",
+              file=sys.stderr)
     return subprocess.Popen(
         [BIN / "pw-coreaudio", *options], env=env, start_new_session=True
     ).pid
